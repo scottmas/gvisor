@@ -3090,6 +3090,7 @@ cc_binary(
         "//test/util:thread_util",
         "//test/util:timer_util",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
     ],

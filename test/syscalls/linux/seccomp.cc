@@ -67,6 +67,10 @@
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
 
+#ifndef SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
+#define SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV (1UL << 5)
+#endif
+
 namespace gvisor {
 namespace testing {
 
@@ -956,7 +960,8 @@ TEST(SeccompTest, SeccompValidatesAllFilterFlags) {
   prog.len = std::size(filter);
   prog.filter = filter;
 
-  // 1. TSYNC, NEW_LISTENER and TSYNC_ESRCH should SUCCEED (supported)
+  // 1. TSYNC, NEW_LISTENER, TSYNC_ESRCH and WAIT_KILLABLE_RECV should SUCCEED
+  // (supported)
   EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
                       SECCOMP_FILTER_FLAG_TSYNC, &prog),
               SyscallSucceeds());
@@ -971,6 +976,15 @@ TEST(SeccompTest, SeccompValidatesAllFilterFlags) {
   ret = syscall(
       __NR_seccomp, SECCOMP_SET_MODE_FILTER,
       SECCOMP_FILTER_FLAG_TSYNC_ESRCH | SECCOMP_FILTER_FLAG_NEW_LISTENER,
+      &prog);
+  EXPECT_THAT(ret, SyscallSucceeds());
+  if (ret >= 0) {
+    close(ret);
+  }
+
+  ret = syscall(
+      __NR_seccomp, SECCOMP_SET_MODE_FILTER,
+      SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV | SECCOMP_FILTER_FLAG_NEW_LISTENER,
       &prog);
   EXPECT_THAT(ret, SyscallSucceeds());
   if (ret >= 0) {

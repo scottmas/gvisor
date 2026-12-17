@@ -42,7 +42,10 @@ type userSockFprog struct {
 	Filter uint64
 }
 
-const seccompSupportedFlags = linux.SECCOMP_FILTER_FLAG_NEW_LISTENER | linux.SECCOMP_FILTER_FLAG_TSYNC | linux.SECCOMP_FILTER_FLAG_TSYNC_ESRCH
+const seccompSupportedFlags = linux.SECCOMP_FILTER_FLAG_NEW_LISTENER |
+	linux.SECCOMP_FILTER_FLAG_TSYNC |
+	linux.SECCOMP_FILTER_FLAG_TSYNC_ESRCH |
+	linux.SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
 
 // seccompSetModeFilter implements SECCOMP_SET_MODE_FILTER.
 func seccompSetModeFilter(t *kernel.Task, flags uint64, addr hostarch.Addr) (uintptr, *kernel.SyscallControl, error) {
@@ -59,6 +62,11 @@ func seccompSetModeFilter(t *kernel.Task, flags uint64, addr hostarch.Addr) (uin
 			// valid together if SECCOMP_FILTER_FLAG_TSYNC_ESRCH is not also set.
 			return 0, nil, linuxerr.EINVAL
 		}
+	}
+
+	if flags&linux.SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV != 0 && flags&linux.SECCOMP_FILTER_FLAG_NEW_LISTENER == 0 {
+		// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV requires a listener.
+		return 0, nil, linuxerr.EINVAL
 	}
 
 	var fprog userSockFprog
@@ -93,7 +101,7 @@ func seccompSetModeFilter(t *kernel.Task, flags uint64, addr hostarch.Addr) (uin
 	var listenerInfo *kernel.SeccompListenerInfo
 	var listenerFile *vfs.FileDescription
 	if flags&linux.SECCOMP_FILTER_FLAG_NEW_LISTENER != 0 {
-		listenerInfo = kernel.NewSeccompListener()
+		listenerInfo = kernel.NewSeccompListener(flags&linux.SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV != 0)
 
 		vfsObj := t.Kernel().VFS()
 		fileFlags := uint32(linux.O_RDWR)
