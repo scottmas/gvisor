@@ -198,6 +198,10 @@ type SeccompListenerInfo struct {
 	// take mu while sending notifications.
 	queue waiter.Queue
 
+	// waitKillableRecv is true if the filter was installed with
+	// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV. waitKillableRecv is immutable.
+	waitKillableRecv bool
+
 	// mu protects listener and all of its fields.
 	mu seccompListenerMutex `state:"nosave"`
 
@@ -263,12 +267,23 @@ func newSeccompNotification(t *Task, data linux.SeccompData) *SeccompNotificatio
 }
 
 // NewSeccompListener initializes a new SeccompListener.
-func NewSeccompListener() *SeccompListenerInfo {
+func NewSeccompListener(waitKillableRecv bool) *SeccompListenerInfo {
 	return &SeccompListenerInfo{
 		listener: &SeccompListener{
 			lastID: SeccompNotifyCookie(rand.Uint64()),
 		},
+		waitKillableRecv: waitKillableRecv,
 	}
+}
+
+// shouldWaitKillableLocked returns true if the target thread of notification
+// must wait for the reply killably: the filter has
+// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV and the supervisor has received the
+// notification. See Linux's kernel/seccomp.c:should_sleep_killable().
+//
+// +checklocks:i.mu
+func (i *SeccompListenerInfo) shouldWaitKillableLocked(notification *SeccompNotification) bool {
+	return i.waitKillableRecv && notification.state != SeccompNotifyStateNew
 }
 
 // findNotificationByIDLocked returns the notification with the specified id, or nil
@@ -339,6 +354,8 @@ func handleAddFDLocked(t *Task, notification *SeccompNotification, addFD *Seccom
 // notify sends a notification to the supervisor thread indicating that we are
 // awaiting its handling of a system call. Afterwards, notify blocks the current
 // task t until either (a) a reply is received or (b) a signal interrupts us.
+// With SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV, only a fatal signal interrupts
+// us once the supervisor has received the notification.
 //
 // Notify returns ERESTARTSYS if we were interrupted by the wait, and ENOSYS if
 // the listener is not registered. Otherwise, notification's val, errno, and flags
@@ -368,10 +385,23 @@ func (i *SeccompListenerInfo) notify(t *Task, notification *SeccompNotification)
 	// Notify the supervisor fd
 	i.queue.Notify(waiter.ReadableEvents)
 
+	// The notification was just queued, so the supervisor has not received it.
+	killable := false
 	for {
-		err := t.Block(notification.ready)
+		var err error
+		if killable {
+			err = t.BlockKillable(notification.ready)
+		} else {
+			err = t.Block(notification.ready)
+		}
 
 		i.mu.Lock()
+
+		// If the supervisor received the notification while we were being
+		// interrupted, wait killably; the signal stays pending.
+		if err != nil && !killable && i.shouldWaitKillableLocked(notification) {
+			err = nil
+		}
 
 		// First, handle any in-flight addFD requests
 		var oldFDs []*vfs.FileDescription
@@ -401,6 +431,7 @@ func (i *SeccompListenerInfo) notify(t *Task, notification *SeccompNotification)
 		if done {
 			l.notifications.Remove(notification)
 		}
+		killable = i.shouldWaitKillableLocked(notification)
 		i.mu.Unlock()
 
 		// If we have any closed FDs from ADDFD operations, close them here
@@ -542,6 +573,10 @@ func (i *SeccompListenerInfo) UnreceiveNotification(id SeccompNotifyCookie) {
 	}
 	notification.state = SeccompNotifyStateNew
 	i.listener.pendingReceives++
+	if i.waitKillableRecv {
+		// The target may be waiting killably; wake it to wait interruptibly.
+		notification.wakeTarget()
+	}
 	i.mu.Unlock()
 	i.queue.Notify(waiter.ReadableEvents)
 }

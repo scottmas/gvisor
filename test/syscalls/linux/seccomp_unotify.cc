@@ -44,11 +44,14 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -85,6 +88,10 @@ constexpr int kSupervisorThreads = 4;
 constexpr int kRaceIterations = 20;
 
 constexpr int kEventTimeoutMs = 30 * 1000;
+
+#ifndef SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
+#define SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV (1UL << 5)
+#endif
 
 // Applies a seccomp-bpf filter that returns SECCOMP_RET_USER_NOTIF for `sysno`
 // and allows all other syscalls. The install has
@@ -234,6 +241,9 @@ void HandleSIGUSR1(int flags) {
   sa.sa_flags = flags;
   TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
 }
+
+// The number of SIGUSR1 signals the target process has handled.
+std::atomic<int> sigusr1_count;
 
 // Returns the number of open fds below 256. Async-signal-safe.
 int CountOpenFDs() {
@@ -1159,6 +1169,134 @@ TEST(SeccompUnotifyTest, KillRemovesNotification) {
               SyscallFailsWithErrno(ENOENT));
   ASSERT_THAT(NotifSend(target.listener(), req.id, 1, 0), SyscallSucceeds());
   EXPECT_THAT(target.Wait(), IsPosixErrorOkAndHolds(0));
+}
+
+// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV is valid only with
+// SECCOMP_FILTER_FLAG_NEW_LISTENER.
+TEST(SeccompUnotifyTest, WaitKillableRecvWithoutNewListenerFails) {
+  EXPECT_THAT(InForkedProcess([] {
+                TEST_PCHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+                TEST_CHECK(SeccompSetModeFilter(
+                               kFilteredSyscall, SECCOMP_RET_USER_NOTIF,
+                               SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) == -1 &&
+                           errno == EINVAL);
+                TEST_CHECK(SeccompSetModeFilter(
+                               kFilteredSyscall, SECCOMP_RET_USER_NOTIF,
+                               SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV |
+                                   SECCOMP_FILTER_FLAG_TSYNC) == -1 &&
+                           errno == EINVAL);
+              }),
+              IsPosixErrorOkAndHolds(0));
+}
+
+// Starts `target` with a listener that has
+// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV. The target process then calls `fn`.
+PosixError StartWaitKillableRecv(Target& target,
+                                 const std::function<void()>& fn) {
+  return target.StartWithoutFilter([&fn](int sock) {
+    InstallListener(sock, kFilteredSyscall,
+                    SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+    fn();
+  });
+}
+
+// Returns whether the thread group `pid` has `sig` pending.
+PosixErrorOr<bool> GroupSignalPending(pid_t pid, int sig) {
+  ASSIGN_OR_RETURN_ERRNO(std::string status,
+                         GetContents(absl::StrCat("/proc/", pid, "/status")));
+  constexpr absl::string_view kPrefix = "ShdPnd:\t";
+  constexpr size_t kMaskLen = 16;
+  const size_t pos = status.find(kPrefix);
+  uint64_t pending;
+  if (pos == std::string::npos ||
+      !absl::SimpleHexAtoi(
+          absl::string_view(status).substr(pos + kPrefix.size(), kMaskLen),
+          &pending)) {
+    return PosixError(EINVAL, "no ShdPnd in /proc/[pid]/status");
+  }
+  return (pending & (uint64_t{1} << (sig - 1))) != 0;
+}
+
+// Before RECV, a signal interrupts the target and withdraws the notification.
+TEST(SeccompUnotifyTest, WaitKillableRecvSignalBeforeRecvInterruptsTarget) {
+  Target target;
+  ASSERT_NO_ERRNO(StartWaitKillableRecv(target, [] {
+    HandleSIGUSR1(0);
+    TEST_CHECK(syscall(kFilteredSyscall) == -1 && errno == EINTR);
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+  }));
+  ASSERT_THAT(Poll(target.listener(), POLLIN, -1),
+              IsPosixErrorOkAndHolds(POLLIN));
+  ASSERT_THAT(kill(target.pid(), SIGUSR1), SyscallSucceeds());
+  ASSERT_NO_ERRNO(target.WaitForStop());
+  struct seccomp_notif req;
+  EXPECT_THAT(NotifRecv(target.listener(), &req),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+// After RECV, a non-fatal signal stays pending until the supervisor responds,
+// and the syscall returns the response.
+TEST(SeccompUnotifyTest, WaitKillableRecvSignalAfterRecvDoesNotInterrupt) {
+  Target target;
+  ASSERT_NO_ERRNO(StartWaitKillableRecv(target, [] {
+    struct sigaction sa = {};
+    sa.sa_handler = +[](int) { sigusr1_count.fetch_add(1); };
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+    TEST_CHECK(syscall(kFilteredSyscall) == 1);
+    // The signal is delivered when the syscall returns.
+    TEST_CHECK(sigusr1_count.load() == 1);
+  }));
+  struct seccomp_notif req;
+  ASSERT_THAT(NotifRecv(target.listener(), &req), SyscallSucceeds());
+  ASSERT_THAT(kill(target.pid(), SIGUSR1), SyscallSucceeds());
+  // Give the target process time to be interrupted, which it must not be.
+  absl::SleepFor(absl::Milliseconds(100));
+  EXPECT_THAT(GroupSignalPending(target.pid(), SIGUSR1),
+              IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(NotifIDValid(target.listener(), req.id), SyscallSucceeds());
+  ASSERT_THAT(NotifSend(target.listener(), req.id, 1, 0), SyscallSucceeds());
+  EXPECT_THAT(target.Wait(), IsPosixErrorOkAndHolds(0));
+}
+
+// A RECV that fails to copy out the notification does not leave the target
+// waiting killably.
+TEST(SeccompUnotifyTest, WaitKillableRecvBadAddressKeepsTargetInterruptible) {
+  Target target;
+  ASSERT_NO_ERRNO(StartWaitKillableRecv(target, [] {
+    HandleSIGUSR1(0);
+    TEST_CHECK(syscall(kFilteredSyscall) == -1 && errno == EINTR);
+  }));
+  ASSERT_THAT(Poll(target.listener(), POLLIN, -1),
+              IsPosixErrorOkAndHolds(POLLIN));
+  // RECV can read a zeroed struct from this memory, but cannot write the
+  // notification to it.
+  const Mapping read_only =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE));
+  EXPECT_THAT(
+      ioctl(target.listener(), SECCOMP_IOCTL_NOTIF_RECV, read_only.ptr()),
+      SyscallFailsWithErrno(EFAULT));
+  ASSERT_THAT(kill(target.pid(), SIGUSR1), SyscallSucceeds());
+  EXPECT_THAT(target.Wait(), IsPosixErrorOkAndHolds(0));
+}
+
+// After RECV, a fatal signal still ends the wait.
+TEST(SeccompUnotifyTest, WaitKillableRecvFatalSignalAfterRecvKillsTarget) {
+  for (const int sig : {SIGKILL, SIGTERM}) {
+    SCOPED_TRACE(absl::StrCat("signal ", sig));
+    Target target;
+    ASSERT_NO_ERRNO(StartWaitKillableRecv(target, [] {
+      syscall(kFilteredSyscall);
+      TEST_CHECK_MSG(false, "the syscall returned");
+    }));
+    struct seccomp_notif req;
+    ASSERT_THAT(NotifRecv(target.listener(), &req), SyscallSucceeds());
+    ASSERT_THAT(kill(target.pid(), sig), SyscallSucceeds());
+    const int status = ASSERT_NO_ERRNO_AND_VALUE(target.Wait());
+    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == sig)
+        << "status " << status;
+    EXPECT_THAT(NotifIDValid(target.listener(), req.id),
+                SyscallFailsWithErrno(ENOENT));
+  }
 }
 
 // In the ADDFD tests, the supervisor creates the pipe after the target
